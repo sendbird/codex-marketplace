@@ -244,6 +244,11 @@ export function renderSetupReport(report) {
     }`,
     "",
   ];
+  if (Array.isArray(report.warnings) && report.warnings.length > 0) {
+    lines.push("Warnings:");
+    for (const warning of report.warnings) lines.push(`- ${warning}`);
+    lines.push("");
+  }
   if (report.actionsTaken.length > 0) {
     lines.push("Actions taken:");
     for (const action of report.actionsTaken) lines.push(`- ${action}`);
@@ -333,9 +338,10 @@ export function renderJobStatusReport(job) {
   }
   const resumeCmd = formatClaudeResumeCommand(job);
   if (resumeCmd) pushKeyValueTableRow(lines, "Resume", `\`${resumeCmd}\``, { raw: true });
-  if (job.status === "queued" || job.status === "running") {
+  if (job.status === "queued" || job.status === "running" || job.status === "cancel_failed") {
     pushKeyValueTableRow(lines, "Cancel", `\`${formatClaudeSkillCommand("cancel", job.id)}\``, { raw: true });
-  } else {
+  }
+  if (job.status !== "queued" && job.status !== "running") {
     pushKeyValueTableRow(lines, "Result", `\`${formatClaudeSkillCommand("result", job.id)}\``, { raw: true });
   }
   if (job.status === "cancel_failed") {
@@ -386,10 +392,18 @@ export function renderStoredJobResult(job, storedJob) {
 }
 
 export function renderCancelReport(job) {
-  const lines = ["# Claude Code Cancel", "", `Cancelled ${job.id}.`, ""];
+  const headline = job.status === "cancel_failed"
+    ? `Cancel failed for ${job.id}.`
+    : `Cancelled ${job.id}.`;
+  const lines = ["# Claude Code Cancel", "", headline, ""];
   if (job.title) lines.push(`- Title: ${job.title}`);
   if (job.summary) lines.push(`- Summary: ${job.summary}`);
-  if (job.status === "cancel_failed") lines.push(`- Warning: Process group may still be alive. Manual cleanup: kill -9 -${job.pgid ?? job.pid}`);
+  if (job.status === "cancel_failed") {
+    lines.push(`- Warning: Process group may still be alive. Manual cleanup: kill -9 -${job.pgid ?? job.pid}`);
+    if (job.note === "Operation not permitted") {
+      lines.push("- The Codex sandbox may block signals to the Claude process; rerun `$cc:cancel` with escalated permissions.");
+    }
+  }
   lines.push("- Check `$cc:status` for the updated queue.");
   return `${lines.join("\n").trimEnd()}\n`;
 }

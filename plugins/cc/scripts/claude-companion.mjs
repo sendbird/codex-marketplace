@@ -11,8 +11,8 @@
  * Adapted from codex-companion.mjs:
  * - Uses claude-cli.mjs instead of app-server/broker
  * - Friendly model aliases canonicalize to lowercase; other names pass through
- * - Default model when --model is unset: opus
- * - No effort default: --effort is forwarded only when the user passes it
+ * - Default model when --model is unset: CC_PLUGIN_CODEX_DEFAULT_MODEL, then opus
+ * - Default effort when --effort is unset: CC_PLUGIN_CODEX_DEFAULT_EFFORT, else none
  * - Claude CLI effort values: low, medium, high, xhigh, max
  * - Legacy effort aliases: none|minimal -> low
  * - Review gate matches upstream setup semantics: Stop hook runs when enabled
@@ -32,19 +32,18 @@ import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
 import {
   resolveCodexHome,
   resolveExpectedPluginDataRoot,
-  resolvePluginCacheInstallInfo,
   resolveWritablePluginDataRoots,
 } from "./lib/codex-paths.mjs";
 import {
   getClaudeAvailability,
   getClaudeAuthStatus,
+  assertSettingSourcesSupported,
+  branchReviewVersionWarning,
   runClaudeTurn,
   runClaudeReview,
   runClaudeAdversarialReview,
-  cancelClaudeProcess,
-  resolveModel,
-  resolveEffort,
-  resolveDefaultModel,
+  resolveConfiguredEffort,
+  resolveConfiguredModel,
   SANDBOX_READ_ONLY_TOOLS,
   createSandboxSettings,
   cleanupSandboxSettings,
@@ -53,6 +52,7 @@ import {
   pruneStaleSandboxSettings,
   pruneStaleReviewMcpConfigs,
 } from "./lib/claude-cli.mjs";
+import { settingSourcesForRun } from "./lib/project-settings.mjs";
 import {
   createReviewIsolation,
   pruneStaleReviewWorktrees,
@@ -61,10 +61,12 @@ import { readStdinIfPiped } from "./lib/fs.mjs";
 import {
   collectReviewContext,
   ensureGitRepository,
-  resolveReviewTarget
+  resolveReviewTarget,
+  tryRepoRoot,
 } from "./lib/git.mjs";
 import { binaryAvailable, getProcessIdentity } from "./lib/process.mjs";
-import { callCodexAppServer } from "./lib/codex-app-server.mjs";
+import { isCodexAppServerUnavailable } from "./lib/codex-app-server.mjs";
+import { repairNativePluginHookTrust } from "./lib/hook-trust.mjs";
 import {
   ensureCodexWritableRoots,
   ensureNativePluginHooksEnabled,
@@ -81,19 +83,18 @@ import {
   getCurrentSessionMarker,
   listJobs,
   patchJob,
+  recordJobOwner,
   JOB_RESERVATION_SUFFIX,
   resolveJobsDir,
-  resolveJobLogFile,
   sanitizeId,
   setCurrentSession,
   setConfig,
-  transitionJob,
   writeJobFile,
-  cleanupOldJobs,
 } from "./lib/state.mjs";
 import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
+  cancelResolvedJob,
   readStoredJob,
   resolveCancelableJob,
   resolveResultJob,
@@ -387,142 +388,6 @@ function configureNativePluginHooks() {
   return changed;
 }
 
-function shouldRepairPluginHookTrust() {
-  return (
-    Boolean(resolvePluginCacheInstallInfo()) ||
-    process.env.CC_PLUGIN_CODEX_FORCE_HOOK_TRUST === "1"
-  );
-}
-
-function pathIsInsideRoot(filePath) {
-  if (typeof filePath !== "string" || !filePath) {
-    return false;
-  }
-  const relativePath = path.relative(ROOT_DIR, path.resolve(filePath));
-  return relativePath === "" || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
-}
-
-function isCurrentPluginHook(hook, pluginInfo) {
-  if (!hook || typeof hook !== "object") {
-    return false;
-  }
-  if (String(hook.source || "").toLowerCase() !== "plugin") {
-    return false;
-  }
-  if (pluginInfo?.pluginId && hook.pluginId !== pluginInfo.pluginId) {
-    return false;
-  }
-  if (pluginInfo == null && typeof hook.pluginId === "string" && !hook.pluginId.startsWith("cc@")) {
-    return false;
-  }
-  return pathIsInsideRoot(hook.sourcePath);
-}
-
-function hookNeedsTrust(hook) {
-  const trustStatus = String(hook?.trustStatus || "").toLowerCase();
-  return trustStatus === "untrusted" || trustStatus === "modified";
-}
-
-async function repairNativePluginHookTrust(cwd) {
-  const pluginInfo = resolvePluginCacheInstallInfo();
-  if (!shouldRepairPluginHookTrust()) {
-    return {
-      attempted: false,
-      ready: true,
-      detail: "not running from an installed Codex plugin cache",
-    };
-  }
-
-  let response;
-  try {
-    response = await callCodexAppServer({
-      cwd,
-      method: "hooks/list",
-      params: { cwds: [cwd] },
-    });
-  } catch (error) {
-    return {
-      attempted: true,
-      ready: false,
-      detail: `unable to inspect native plugin hooks: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    };
-  }
-
-  const entries = Array.isArray(response?.data) ? response.data : [];
-  const hooks = entries.flatMap((entry) => (Array.isArray(entry?.hooks) ? entry.hooks : []));
-  const pluginHooks = hooks.filter((hook) => isCurrentPluginHook(hook, pluginInfo));
-  const untrustedHooks = pluginHooks.filter(
-    (hook) => hookNeedsTrust(hook) && typeof hook.key === "string" && hook.currentHash
-  );
-
-  if (pluginHooks.length === 0) {
-    return {
-      attempted: true,
-      ready: false,
-      found: 0,
-      trusted: 0,
-      detail: "no native plugin hooks were reported for this plugin",
-    };
-  }
-  if (untrustedHooks.length === 0) {
-    return {
-      attempted: true,
-      ready: true,
-      found: pluginHooks.length,
-      trusted: 0,
-      detail: `native plugin hooks already trusted (${pluginHooks.length})`,
-    };
-  }
-
-  const value = Object.fromEntries(
-    untrustedHooks.map((hook) => [
-      hook.key,
-      {
-        trusted_hash: hook.currentHash,
-      },
-    ])
-  );
-
-  try {
-    await callCodexAppServer({
-      cwd,
-      method: "config/batchWrite",
-      params: {
-        edits: [
-          {
-            keyPath: "hooks.state",
-            value,
-            mergeStrategy: "upsert",
-          },
-        ],
-        filePath: null,
-        expectedVersion: null,
-        reloadUserConfig: true,
-      },
-    });
-  } catch (error) {
-    return {
-      attempted: true,
-      ready: false,
-      found: pluginHooks.length,
-      trusted: 0,
-      detail: `unable to trust native plugin hooks: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    };
-  }
-
-  return {
-    attempted: true,
-    ready: true,
-    found: pluginHooks.length,
-    trusted: untrustedHooks.length,
-    detail: `trusted ${untrustedHooks.length} native plugin hooks`,
-  };
-}
-
 function checkHooksStatus() {
   const bundledHooksFile = path.join(ROOT_DIR, "hooks", "hooks.json");
   if (!fs.existsSync(bundledHooksFile)) {
@@ -542,18 +407,38 @@ function checkHooksStatus() {
   };
 }
 
-function ensureClaudeReady(cwd) {
-  const authStatus = getClaudeAuthStatus(cwd);
+function ensureClaudeReady(cwd, settingSources) {
+  let claudeVersion;
+  if (settingSources) {
+    const availability = getClaudeAvailability(cwd);
+    if (!availability.available) {
+      throw new Error(
+        "Claude Code CLI is not installed or is missing required runtime support. Install it, then rerun `$cc:setup`."
+      );
+    }
+    assertSettingSourcesSupported(availability.detail);
+    claudeVersion = availability.detail;
+  }
+
+  const authStatus = getClaudeAuthStatus(cwd, settingSources ? { settingSources } : {});
   if (!authStatus.available) {
     throw new Error(
       "Claude Code CLI is not installed or is missing required runtime support. Install it, then rerun `$cc:setup`."
     );
   }
   if (!authStatus.loggedIn) {
+    if (settingSources) {
+      throw new Error(
+        "This run loads user-level settings only, because project settings were isolated or this is a branch review. " +
+          "Provider and auth settings that exist only in project or local settings, such as CLAUDE_CODE_USE_BEDROCK, ANTHROPIC_BASE_URL, or apiKeyHelper, must live in ~/.claude/settings.json or the environment. " +
+          "For a plain login, run `claude auth login` and retry."
+      );
+    }
     throw new Error(
       "Claude Code CLI is not authenticated. Run `claude auth login` and retry."
     );
   }
+  return claudeVersion;
 }
 
 function buildSetupReport(
@@ -572,6 +457,12 @@ function buildSetupReport(
   const authStatus = getClaudeAuthStatus(cwd);
   const hooksStatus = checkHooksStatus();
   const config = pluginStateReady ? pluginConfig : null;
+
+  const warnings = [];
+  if (claudeStatus.available) {
+    const versionWarning = branchReviewVersionWarning(claudeStatus.detail);
+    if (versionWarning) warnings.push(versionWarning);
+  }
 
   const nextSteps = [];
   if (!claudeStatus.available) {
@@ -616,6 +507,7 @@ function buildSetupReport(
     },
     reviewGateEnabled: config ? Boolean(config.stopReviewGate) : null,
     actionsTaken,
+    warnings,
     nextSteps
   };
 }
@@ -657,6 +549,7 @@ async function handleSetup(argv) {
   let pluginStateDetail = `plugin data roots verified: ${pluginDataRoots.join(", ")}`;
   let pluginStateNextStep = null;
   let pluginConfig = null;
+  let pluginRootProbeError = null;
   const recordPluginStateFailure = (error) => {
     pluginStateReady = false;
     pluginStateDetail = `unable to access plugin state: ${
@@ -668,14 +561,19 @@ async function handleSetup(argv) {
   try {
     writableRootChanged = await ensureCodexWritableRoots(cwd, pluginDataRoots);
   } catch (error) {
-    pluginStateReady = false;
-    pluginStateDetail = `unable to configure plugin data roots: ${
-      error instanceof Error ? error.message : String(error)
-    }`;
-    pluginStateNextStep =
-      `Allow ${pluginDataRoots.join(", ")} under ` +
-      "`sandbox_workspace_write.writable_roots` in `~/.codex/config.toml`, " +
-      "restart Codex, then rerun `$cc:setup`.";
+    if (isCodexAppServerUnavailable(error)) {
+      pluginRootProbeError = error instanceof Error ? error.message : String(error);
+    } else {
+      const message = error instanceof Error ? error.message : String(error);
+      pluginStateReady = false;
+      pluginStateDetail = `unable to configure plugin data roots: ${message}`;
+      pluginStateNextStep =
+        error?.code === "ENOENT"
+          ? "The Codex executable failed to start. Check that Codex is installed and runnable, then rerun `$cc:setup`."
+          : `Allow ${pluginDataRoots.join(", ")} under ` +
+            "`sandbox_workspace_write.writable_roots` in `~/.codex/config.toml`, " +
+            "restart Codex, then rerun `$cc:setup`.";
+    }
   }
   if (writableRootChanged) {
     pluginStateReady = false;
@@ -693,6 +591,11 @@ async function handleSetup(argv) {
     try {
       ensureStateDir(workspaceRoot);
       pluginConfig = getConfig(workspaceRoot);
+      if (pluginRootProbeError) {
+        pluginStateDetail =
+          "plugin data roots app-server check unavailable; direct plugin state access verified: " +
+          pluginRootProbeError;
+      }
     } catch (error) {
       recordPluginStateFailure(error);
     }
@@ -752,6 +655,10 @@ function buildAdversarialReviewPrompt(context, focusText) {
   });
 }
 
+function withProjectSettingsNote(rendered, note) {
+  return note ? `${note}\n\n${rendered}` : rendered;
+}
+
 function buildReviewPrompt(context) {
   // For standard review, provide the diff context with a simpler prompt
   return [
@@ -772,8 +679,7 @@ function buildReviewPrompt(context) {
 // ---------------------------------------------------------------------------
 
 async function executeReviewRun(request) {
-  ensureClaudeReady(request.cwd);
-  ensureGitRepository(request.cwd);
+  const repoRoot = ensureGitRepository(request.cwd);
 
   // Sweep dead resources from previous crashed runs before allocating new ones.
   try { pruneStaleReviewWorktrees(request.cwd); } catch {}
@@ -786,6 +692,8 @@ async function executeReviewRun(request) {
   });
   const focusText = request.focusText?.trim() ?? "";
   const reviewName = request.reviewName ?? "Review";
+  const projectSettings = settingSourcesForRun(repoRoot, target.mode);
+  const claudeVersion = ensureClaudeReady(request.cwd, projectSettings.settingSources);
 
   if (reviewName === "Review") {
     // Standard review via Claude CLI — read-only sandbox + ephemeral worktree.
@@ -794,7 +702,7 @@ async function executeReviewRun(request) {
     let result;
     const sandboxSettingsFile = createSandboxSettings("read-only");
     try {
-      const isolation = createReviewIsolation(request.cwd, target, { label: "review" });
+      const isolation = createReviewIsolation(context.repoRoot, target, { label: "review" });
       try {
         const mcpConfigFile = createReviewMcpConfig(isolation.gitRoot);
         try {
@@ -805,6 +713,8 @@ async function executeReviewRun(request) {
             onSpawn: request.onSpawn,
             permissionMode: "dontAsk",
             settingsFile: sandboxSettingsFile,
+            settingSources: projectSettings.settingSources,
+            claudeVersion,
             mcpConfigFile,
             strictMcpConfig: true,
           });
@@ -829,14 +739,14 @@ async function executeReviewRun(request) {
         stdout: result.result
       }
     };
-    const rendered = [
+    const rendered = withProjectSettingsNote([
       `# Claude Code ${reviewName}`,
       "",
       `Target: ${target.label}`,
       "",
       typeof result.result === "string" ? result.result : JSON.stringify(result.result, null, 2),
       ""
-    ].join("\n");
+    ].join("\n"), projectSettings.note);
 
     return {
       exitStatus: resolveClaudeExitStatus(result),
@@ -878,6 +788,8 @@ async function executeReviewRun(request) {
             onSpawn: request.onSpawn,
             permissionMode: "dontAsk",
             settingsFile: sandboxSettingsFile,
+            settingSources: projectSettings.settingSources,
+            claudeVersion,
             mcpConfigFile,
             strictMcpConfig: true,
           }
@@ -939,11 +851,11 @@ async function executeReviewRun(request) {
     threadId: result.sessionId,
     turnId: null,
     payload,
-    rendered: renderReviewResult(parsed, {
+    rendered: withProjectSettingsNote(renderReviewResult(parsed, {
       reviewLabel: reviewName,
       targetLabel: context.target.label,
       reasoningSummary: null
-    }),
+    }), projectSettings.note),
     summary:
       parsed.parsed?.summary ??
       firstMeaningfulLine(
@@ -980,8 +892,22 @@ function buildTaskRunMetadata({ prompt, resumeLast = false }) {
 }
 
 async function executeTaskRun(request) {
-  const workspaceRoot = resolveWorkspaceRoot(request.cwd);
-  ensureClaudeReady(request.cwd);
+  let repoRoot = null;
+  if (Object.hasOwn(request, "repoRoot")) {
+    repoRoot = request.repoRoot;
+  } else {
+    try {
+      repoRoot = tryRepoRoot(request.cwd);
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+  const workspaceRoot = repoRoot ?? request.cwd;
+  const projectSettings = request.projectSettings ?? settingSourcesForRun(repoRoot, "task");
+  let claudeVersion = request.claudeVersion;
+  if (!request.claudeReady) {
+    claudeVersion = ensureClaudeReady(request.cwd, projectSettings.settingSources);
+  }
 
   const taskMetadata = buildTaskRunMetadata({
     prompt: request.prompt,
@@ -1000,6 +926,7 @@ async function executeTaskRun(request) {
     effort: request.effort ?? undefined,
     permissionMode: request.write ? "bypassPermissions" : "dontAsk",
     settingsFile: sandboxSettingsFile,
+    settingSources: projectSettings.settingSources,
   };
 
   // workspace-write: all tools (no allowedTools = everything including MCP/Skill/Agent)
@@ -1022,6 +949,7 @@ async function executeTaskRun(request) {
   try {
     result = await runClaudeTurn(workspaceRoot, prompt, {
       ...claudeOptions,
+      claudeVersion,
       onProgress: request.onProgress,
       onSpawn: request.onSpawn,
     });
@@ -1032,11 +960,11 @@ async function executeTaskRun(request) {
   const rawOutput =
     typeof result.finalMessage === "string" ? result.finalMessage : "";
   const failureMessage = result.stderr ?? "";
-  const rendered = renderTaskResult({
+  const rendered = withProjectSettingsNote(renderTaskResult({
       rawOutput,
       failureMessage
     }
-  );
+  ), projectSettings.note);
   const payload = {
     status: result.status,
     warning: result.warning ?? null,
@@ -1201,6 +1129,15 @@ function spawnDetachedWorker(cwd, command, jobId, logFile) {
   }
 }
 
+function recordDetachedOwner(job, child) {
+  if (child.pid == null) return;
+  let ownerPidIdentity = null;
+  try {
+    ownerPidIdentity = getProcessIdentity(child.pid);
+  } catch {}
+  recordJobOwner(job.workspaceRoot, job.id, child.pid, ownerPidIdentity);
+}
+
 function enqueueBackgroundReview(cwd, job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
@@ -1216,16 +1153,7 @@ function enqueueBackgroundReview(cwd, job, request) {
   writeJobFile(job.workspaceRoot, job.id, queuedRecord);
 
   const child = spawnDetachedWorker(cwd, "review-worker", job.id, logFile);
-  if (child.pid != null) {
-    let pidIdentity = null;
-    try {
-      pidIdentity = getProcessIdentity(child.pid);
-    } catch {}
-    patchJob(job.workspaceRoot, job.id, {
-      pid: child.pid,
-      pidIdentity,
-    });
-  }
+  recordDetachedOwner(job, child);
 
   return {
     payload: {
@@ -1268,7 +1196,8 @@ function buildTaskRequest({
   resumeLast,
   resumeSessionId,
   jobId,
-  markViewedOnSuccess
+  markViewedOnSuccess,
+  claudeVersion
 }) {
   return {
     cwd,
@@ -1279,7 +1208,9 @@ function buildTaskRequest({
     resumeLast,
     resumeSessionId,
     jobId,
-    markViewedOnSuccess
+    markViewedOnSuccess,
+    claudeVersion,
+    claudeReady: true
   };
 }
 
@@ -1408,16 +1339,7 @@ function enqueueBackgroundTask(cwd, job, request) {
   writeJobFile(job.workspaceRoot, job.id, queuedRecord);
 
   const child = spawnDetachedWorker(cwd, "task-worker", job.id, logFile);
-  if (child.pid != null) {
-    let pidIdentity = null;
-    try {
-      pidIdentity = getProcessIdentity(child.pid);
-    } catch {}
-    patchJob(job.workspaceRoot, job.id, {
-      pid: child.pid,
-      pidIdentity,
-    });
-  }
+  recordDetachedOwner(job, child);
 
   return {
     payload: {
@@ -1540,11 +1462,11 @@ async function handleReviewCommand(argv, config) {
     Boolean(options.background)
   );
 
-  const requestedModel = resolveModel(options.model);
-  const resolvedModel = resolveDefaultModel(requestedModel);
+  const resolvedModel = resolveConfiguredModel(options.model);
 
   await withReleasedReservation(workspaceRoot, explicitJobId, async () => {
     // Validate inside the reservation guard so failures do not leak markers.
+    const resolvedEffort = resolveConfiguredEffort(options.effort);
     config.validateRequest?.(target, focusText);
     assertDelegationAllowed(workspaceRoot, ownerSessionId, "review");
     const metadata = buildReviewJobMetadata(config.reviewName, target);
@@ -1567,7 +1489,7 @@ async function handleReviewCommand(argv, config) {
         base: options.base,
         scope: options.scope,
         model: resolvedModel,
-        effort: options.effort,
+        effort: resolvedEffort,
         focusText,
         reviewName: config.reviewName,
         markViewedOnSuccess
@@ -1589,7 +1511,7 @@ async function handleReviewCommand(argv, config) {
           base: options.base,
           scope: options.scope,
           model: resolvedModel,
-          effort: options.effort,
+          effort: resolvedEffort,
           focusText,
           reviewName: config.reviewName,
           onProgress: progress,
@@ -1641,9 +1563,8 @@ async function handleTask(argv) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
 
-  const requestedModel = resolveModel(options.model);
-  const model = resolveDefaultModel(requestedModel);
-  const effort = options.effort ? resolveEffort(options.effort) : null;
+  const model = resolveConfiguredModel(options.model);
+  const effort = resolveConfiguredEffort(options.effort);
   const prompt = readTaskPrompt(cwd, options, positionals);
   const markViewedOnSuccess = resolveMarkViewedOnSuccess(
     options["view-state"],
@@ -1660,7 +1581,14 @@ async function handleTask(argv) {
   if (!prompt && !resumeLast) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume.");
   }
-  ensureClaudeReady(cwd);
+  let taskRepoRoot = null;
+  try {
+    taskRepoRoot = tryRepoRoot(cwd);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  const taskProjectSettings = settingSourcesForRun(taskRepoRoot, "task");
+  const claudeVersion = ensureClaudeReady(cwd, taskProjectSettings.settingSources);
 
   const write = Boolean(options.write);
   const ownerSessionId = resolveOwnerSessionId(options["owner-session-id"]);
@@ -1706,7 +1634,8 @@ async function handleTask(argv) {
         resumeLast,
         resumeSessionId,
         jobId: job.id,
-        markViewedOnSuccess
+        markViewedOnSuccess,
+        claudeVersion
       });
       const { payload } = enqueueBackgroundTask(cwd, job, request);
       outputCommandResult(
@@ -1730,7 +1659,11 @@ async function handleTask(argv) {
           resumeSessionId,
           onSpawn,
           jobId: job.id,
-          onProgress: progress
+          onProgress: progress,
+          repoRoot: taskRepoRoot,
+          projectSettings: taskProjectSettings,
+          claudeReady: true,
+          claudeVersion,
         }),
       {
         json: options.json,
@@ -2029,83 +1962,24 @@ async function handleCancel(argv) {
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference);
-  const existing = readStoredJob(workspaceRoot, job.id) ?? {};
-
-  // CAS: running/queued → cancelling
-  const transition = transitionJob(
-    workspaceRoot,
-    job.id,
-    ["running", "queued"],
-    "cancelling"
-  );
-  if (!transition.transitioned) {
+  const outcome = await cancelResolvedJob(workspaceRoot, job);
+  if (!outcome.transitioned) {
     outputCommandResult(
-      { jobId: job.id, status: job.status },
-      `Job ${job.id} is already ${job.status}.\n`,
+      { jobId: job.id, status: outcome.previousStatus },
+      `Job ${job.id} is already ${outcome.previousStatus}.\n`,
       options.json
     );
     return;
   }
 
-  // Cancel via process group kill with PID identity verification
-  const pid = existing.pid ?? job.pid;
-  const pidIdentity = existing.pidIdentity ?? null;
-  /** @type {{ cancelled: boolean, note?: string }} */
-  let cancelResult = { cancelled: true, note: "No PID to cancel" };
-  const jobLogFile = resolveJobLogFile(workspaceRoot, job.id);
-
-  if (pid && Number.isFinite(pid)) {
-    if (!pidIdentity) {
-      cancelResult = {
-        cancelled: false,
-        note: "Refusing to cancel a stored process without a PID identity.",
-      };
-    } else {
-      cancelResult = await cancelClaudeProcess(pid, pidIdentity);
-    }
-    appendLogLine(
-      jobLogFile,
-      cancelResult.cancelled
-        ? `Process cancelled.${cancelResult.note ? ` ${cancelResult.note}` : ""}`
-        : `Cancel attempt failed.${cancelResult.note ? ` ${cancelResult.note}` : ""}`
-    );
-  }
-
-  // Determine final status based on actual cancellation result
-  const completedAt = nowIso();
-  const finalStatus = cancelResult.cancelled ? "cancelled" : "cancel_failed";
-
-  // CAS: cancelling → cancelled/cancel_failed
-  if (finalStatus === "cancelled") {
-    transitionJob(workspaceRoot, job.id, ["cancelling"], "cancelled", {
-      completedAt,
-      errorMessage: "Cancelled by user.",
-      pid: null,
-      pidIdentity: null,
-    });
-  } else {
-    // cancel_failed: PRESERVE PID/PGID for manual cleanup
-    transitionJob(workspaceRoot, job.id, ["cancelling"], "cancel_failed", {
-      completedAt,
-      errorMessage: `Cancel failed: ${cancelResult.note ?? "process group still alive"}`,
-      note: cancelResult.note ?? null,
-      pgid: pid, // Preserve for manual kill hint
-      // Keep pid/pidIdentity for recovery
-    });
-  }
-
-  appendLogLine(jobLogFile, `Cancel result: ${finalStatus}`);
-  cleanupOldJobs(workspaceRoot);
-
-  const nextJob = { ...job, status: finalStatus, phase: finalStatus };
   const payload = {
     jobId: job.id,
-    status: finalStatus,
+    status: outcome.finalStatus,
     title: job.title,
-    note: cancelResult.note,
+    note: outcome.note,
   };
 
-  outputCommandResult(payload, renderCancelReport(nextJob), options.json);
+  outputCommandResult(payload, renderCancelReport(outcome.reportJob), options.json);
 }
 
 // ---------------------------------------------------------------------------

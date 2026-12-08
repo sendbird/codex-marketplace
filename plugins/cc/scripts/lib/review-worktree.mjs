@@ -16,6 +16,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolvePluginRuntimeRoot } from "./codex-paths.mjs";
+import { tryRepoRoot } from "./git.mjs";
 
 const WORKTREE_DIR_NAME = "review-worktrees";
 
@@ -135,17 +136,35 @@ function cleanupWorktreeDir(worktreePath) {
  * that the reviewer is supposed to inspect — `git status` would report clean,
  * `git diff` would show nothing, and the MCP server pointed at the worktree
  * would mislead Claude into thinking the repo is unchanged. Instead we run in
- * the original repo and rely on the Bash-free allowlist for containment.
+ * the original repo with the Bash-free allowlist. That allowlist limits the
+ * model's tools; it does not stop the repo's project settings from loading.
  *
- * Returns `{ cwd, gitRoot, cleanup }`. `gitRoot` is the path the MCP git server
- * should be rooted at; `cwd` is what the Claude CLI should treat as the
- * working directory.
+ * Returns `{ cwd, gitRoot, cleanup, isolated }`. `gitRoot` is the path the
+ * MCP git server should be rooted at; `cwd` is what the Claude CLI should
+ * treat as the working directory. Callers choose `--setting-sources` with
+ * `settingSourcesForRun`.
  */
+function workingTreeGitRoot(start) {
+  let top = null;
+  try {
+    top = tryRepoRoot(start);
+  } catch {
+    return start;
+  }
+  if (!top) return start;
+  try {
+    if (fs.realpathSync(start) === fs.realpathSync(top)) return start;
+  } catch {
+    return top;
+  }
+  return top;
+}
+
 export function createReviewIsolation(repoRoot, target, { label = "review" } = {}) {
   if (target?.mode === "working-tree") {
     return {
       cwd: repoRoot,
-      gitRoot: repoRoot,
+      gitRoot: workingTreeGitRoot(repoRoot),
       cleanup: () => {},
       isolated: false,
     };

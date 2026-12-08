@@ -36,6 +36,9 @@ import {
 import {
   getClaudeAvailability,
   getClaudeAuthStatus,
+  resolveConfiguredEffort,
+  resolveConfiguredModel,
+  settingSourcesGateSkipNote,
   cleanupReviewMcpConfig,
   cleanupSandboxSettings,
   createReviewMcpConfig,
@@ -44,6 +47,7 @@ import {
   SANDBOX_STOP_REVIEW_TOOLS,
 } from "../scripts/lib/claude-cli.mjs";
 import { getWorkingTreeFingerprint } from "../scripts/lib/git.mjs";
+import { binaryAvailable } from "../scripts/lib/process.mjs";
 import { SESSION_ID_ENV } from "../scripts/lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "../scripts/lib/workspace.mjs";
 
@@ -81,19 +85,61 @@ function boundReasonForHookOutput(reason, runId) {
   return `${text.slice(0, MAX_INLINE_REASON_CHARS).trimEnd()}…${suffix}`;
 }
 
-function buildSetupNote(cwd) {
+function buildSetupSkip(cwd) {
+  const gitBinary = binaryAvailable("git", ["--version"], { cwd });
+  if (!gitBinary.available && gitBinary.detail === "not found") {
+    return {
+      skip: {
+        status: "skipped_git_unavailable",
+        reason: "git is not installed, so the turn-end review gate cannot delimit this turn. The turn was not blocked. Install Git and retry.",
+      },
+    };
+  }
+
   const availability = getClaudeAvailability(cwd);
   if (!availability.available) {
-    return `Claude Code is not set up for the review gate. ${availability.detail}. Run $cc:setup.`;
+    return {
+      skip: {
+        status: "skipped_claude_not_ready",
+        reason: `Claude Code is not set up for the review gate. ${availability.detail}. Run $cc:setup.`,
+      },
+    };
   }
 
-  const authStatus = getClaudeAuthStatus(cwd);
+  const versionNote = settingSourcesGateSkipNote(availability.detail);
+  if (versionNote) {
+    return { skip: { status: "skipped_claude_version", reason: versionNote } };
+  }
+
+  const authStatus = getClaudeAuthStatus(cwd, { settingSources: "user" });
   if (!authStatus.loggedIn) {
     const detail = authStatus.detail ? ` ${authStatus.detail}.` : "";
-    return `Claude Code is not set up for the review gate.${detail} Run $cc:setup and, if needed, \`claude auth login\`.`;
+    return {
+      skip: {
+        status: "skipped_claude_not_ready",
+        reason: `Claude Code is not set up for the review gate.${detail} Run $cc:setup and, if needed, \`claude auth login\`.`,
+      },
+    };
   }
 
-  return null;
+  let effort;
+  try {
+    effort = resolveConfiguredEffort(undefined);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      skip: {
+        status: "skipped_invalid_effort",
+        reason: `${detail} The turn-end review gate skipped this turn and did not block it. Fix CC_PLUGIN_CODEX_DEFAULT_EFFORT.`,
+      },
+    };
+  }
+
+  return {
+    versionOutput: availability.detail,
+    model: resolveConfiguredModel(undefined, null),
+    effort,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -182,7 +228,7 @@ function parseStopReviewOutput(rawOutput) {
 // Review execution via Claude CLI
 // ---------------------------------------------------------------------------
 
-async function runStopReview(cwd, input = {}) {
+async function runStopReview(cwd, input = {}, launch = {}) {
   const prompt = buildStopReviewPrompt(input);
   const sandboxSettingsFile = createSandboxSettings("read-only");
   let mcpConfigFile = null;
@@ -195,6 +241,10 @@ async function runStopReview(cwd, input = {}) {
       maxTurns: 5,
       permissionMode: "dontAsk",
       settingsFile: sandboxSettingsFile,
+      settingSources: "user",
+      claudeVersion: launch.claudeVersion ?? null,
+      model: launch.model,
+      effort: launch.effort,
       mcpConfigFile,
       strictMcpConfig: true,
     });
@@ -320,12 +370,21 @@ function evaluateTurnEditGate(cwd, workspaceRoot, sessionId) {
       current,
     };
   } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    // A missing git binary is a setup skip. buildSetupSkip reports it.
+    if (error?.code === "ENOENT") {
+      return {
+        shouldSkipReview: false,
+        reason: `Turn-baseline comparison failed: ${detail}`,
+        baseline,
+        current: null,
+      };
+    }
     return {
-      shouldSkipReview: false,
-      reason:
-        error instanceof Error
-          ? `Turn-baseline comparison failed: ${error.message}`
-          : `Turn-baseline comparison failed: ${String(error)}`,
+      shouldSkipReview: true,
+      skipStatus: "skipped_turn_not_delimited",
+      skipNote: `Claude Code turn-end review skipped: this turn could not be delimited (${detail}). The turn was not blocked.`,
+      reason: `Turn-baseline comparison failed: ${detail}`,
       baseline,
       current: null,
     };
@@ -412,15 +471,16 @@ async function main() {
     return;
   }
 
-  const setupNote = buildSetupNote(cwd);
-  if (setupNote) {
+  const setup = buildSetupSkip(cwd);
+  if (setup.skip) {
     persistFinal({
-      status: "skipped_claude_not_ready",
-      reason: setupNote,
+      status: setup.skip.status,
+      reason: setup.skip.reason,
+      claudeInvoked: false,
       runningTaskNote,
       ...fingerprintFields,
     });
-    logNote(setupNote);
+    logNote(setup.skip.reason);
     logNote(runningTaskNote);
     return;
   }
@@ -431,7 +491,11 @@ async function main() {
     runningTaskNote,
     ...fingerprintFields,
   });
-  const review = await runStopReview(cwd, input);
+  const review = await runStopReview(cwd, input, {
+    claudeVersion: setup.versionOutput,
+    model: setup.model,
+    effort: setup.effort,
+  });
   if (!review.ok) {
     persistFinal({
       status: "blocked",
