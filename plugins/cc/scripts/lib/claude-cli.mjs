@@ -14,7 +14,13 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizePathSlashes, resolvePluginRuntimeRoot } from "./codex-paths.mjs";
-import { getProcessIdentity, validateProcessIdentity } from "./process.mjs";
+import {
+  getProcessIdentity,
+  isProcessAlive,
+  succeededGroupProbeIsLive,
+  terminateProcessTree,
+  validateProcessIdentity,
+} from "./process.mjs";
 
 const CLAUDE_PACKAGE_EXE_PARTS = [
   "node_modules",
@@ -24,7 +30,6 @@ const CLAUDE_PACKAGE_EXE_PARTS = [
   "claude.exe",
 ];
 
-/** @visibleForTesting */
 export function resolveClaudeBin(options = {}) {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
@@ -134,26 +139,133 @@ function appendTextTail(existing, chunk, maxBytes) {
 // Availability & Auth
 // ---------------------------------------------------------------------------
 
+/**
+ * Classify a `claude --version` spawnSync result.
+ * ENOENT stays "not found". A timeout or any other failure keeps its own detail.
+ */
+export function claudeAvailabilityFromProbe(result) {
+  const error = result?.error;
+  if (error) {
+    if (error.code === "ENOENT") {
+      return { available: false, detail: "claude CLI not found in PATH" };
+    }
+    const code = error.code ? String(error.code) : "error";
+    return { available: false, detail: `claude --version failed: ${code}` };
+  }
+
+  if (!result || result.status !== 0) {
+    const status = result?.status ?? "unknown";
+    const signal = result?.signal ? ` signal ${result.signal}` : "";
+    const stderr = String(result?.stderr ?? "").trim().replace(/\s+/g, " ").slice(0, 200);
+    return {
+      available: false,
+      detail: stderr
+        ? `claude --version exited ${status}${signal}: ${stderr}`
+        : `claude --version exited ${status}${signal}`,
+    };
+  }
+
+  return { available: true, detail: String(result.stdout ?? "").trim() };
+}
+
 export function getClaudeAvailability(cwd) {
-  try {
-    const result = spawnSync(CLAUDE_BIN, ["--version"], {
-      cwd,
-      encoding: "utf8",
-      timeout: 10_000,
-    });
-    if (result.status !== 0) throw new Error("non-zero exit");
-    return { available: true, detail: (result.stdout ?? "").trim() };
-  } catch {
-    return { available: false, detail: "claude CLI not found in PATH" };
+  const result = spawnSync(CLAUDE_BIN, ["--version"], {
+    cwd,
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  return claudeAvailabilityFromProbe(result);
+}
+
+// The latest Claude Code release that fixed `--setting-sources` letting
+// excluded settings through. Older releases accept the flag but still load
+// nested `.claude/rules/*.md` files (fixed in 2.1.211), apply the command
+// sandbox's filesystem configuration from excluded sources (2.1.246), and
+// start spawned sessions without the restriction (2.1.281), per the Claude
+// Code changelog.
+const SETTING_SOURCES_MIN_VERSION = [2, 1, 281];
+
+function readClaudeRelease(versionOutput) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?=\s|$)/.exec(String(versionOutput ?? "").trim());
+  if (!match) return null;
+  return { text: match[0], parts: match.slice(1, 4).map(Number) };
+}
+
+function isBelowSettingSourcesMin(parts) {
+  const [major, minor, patch] = parts;
+  const [minMajor, minMinor, minPatch] = SETTING_SOURCES_MIN_VERSION;
+  return (major - minMajor || minor - minMinor || patch - minPatch) < 0;
+}
+
+export function settingSourcesSupport(versionOutput) {
+  const release = readClaudeRelease(versionOutput);
+  const min = SETTING_SOURCES_MIN_VERSION.join(".");
+  return {
+    release,
+    supported: Boolean(release) && !isBelowSettingSourcesMin(release.parts),
+    min,
+  };
+}
+
+/**
+ * Warning text when a readable release is older than SETTING_SOURCES_MIN_VERSION.
+ * Unreadable output returns null; commands that isolate still refuse that output.
+ */
+export function branchReviewVersionWarning(versionOutput) {
+  const support = settingSourcesSupport(versionOutput);
+  if (!support.release || support.supported) return null;
+  return `Claude Code ${support.release.text} is older than ${support.min}. Branch reviews, the turn-end review gate, and a review or rescue whose checkout changes project config need Claude Code ${support.min} or later.`;
+}
+
+/**
+ * Skip note for the unattended turn-end gate. Null when the release can apply
+ * `--setting-sources`. The gate must not block on an old or unreadable CLI.
+ */
+export function settingSourcesGateSkipNote(versionOutput) {
+  const support = settingSourcesSupport(versionOutput);
+  if (!support.release) {
+    return (
+      `Cannot read a Claude Code release version from \`claude --version\` output ${JSON.stringify(versionOutput)}. ` +
+      `The turn-end review gate needs Claude Code ${support.min} or later, so this turn was not blocked. Update Claude Code.`
+    );
+  }
+  if (support.supported) return null;
+  return (
+    `Claude Code ${support.release.text} is older than ${support.min}. ` +
+    `The turn-end review gate needs Claude Code ${support.min} or later, so this turn was not blocked. Update Claude Code.`
+  );
+}
+
+/**
+ * Throw unless `claude --version` output starts with a release version, plain
+ * `major.minor.patch`, at or above SETTING_SOURCES_MIN_VERSION.
+ */
+export function assertSettingSourcesSupported(versionOutput) {
+  const support = settingSourcesSupport(versionOutput);
+  if (!support.release) {
+    throw new Error(
+      `Cannot read a Claude Code release version from \`claude --version\` output ${JSON.stringify(versionOutput)}.`
+    );
+  }
+  if (!support.supported) {
+    throw new Error(
+      `Claude Code ${support.release.text} can load settings from the code under review even with --setting-sources. ` +
+        `Update Claude Code to ${support.min} or later to review a branch, or a working tree or rescue whose checkout changes project config.`
+    );
   }
 }
 
-export function getClaudeAuthStatus(cwd) {
+export function getClaudeAuthStatus(cwd, options = {}) {
   if (process.env.ANTHROPIC_API_KEY) {
     return { available: true, loggedIn: true, detail: "API key configured" };
   }
+  // `--setting-sources` is a global flag. Claude Code 2.1.339 rejects it
+  // after the subcommand (`claude auth status --setting-sources user`).
+  const args = options.settingSources
+    ? ["--setting-sources", options.settingSources, "auth", "status"]
+    : ["auth", "status"];
   try {
-    const result = spawnSync(CLAUDE_BIN, ["auth", "status"], {
+    const result = spawnSync(CLAUDE_BIN, args, {
       cwd,
       encoding: "utf8",
       timeout: 10_000,
@@ -161,10 +273,13 @@ export function getClaudeAuthStatus(cwd) {
     if (result.status !== 0) throw new Error("not authenticated");
     return { available: true, loggedIn: true, detail: "authenticated" };
   } catch {
+    const detail = options.settingSources
+      ? `not authenticated under --setting-sources ${options.settingSources}. Provider and auth settings in project or local settings are not used; put them in user settings or the environment`
+      : "not authenticated — run `claude auth login`";
     return {
       available: true,
       loggedIn: false,
-      detail: "not authenticated — run `claude auth login`",
+      detail,
     };
   }
 }
@@ -651,13 +766,36 @@ const FRIENDLY_ALIASES = new Set(["fable", "opus", "sonnet", "haiku"]);
 // No per-model effort defaults. Which effort levels a model supports — and what
 // it falls back to — is owned by Claude Code, not this plugin: Haiku 4.5 is not
 // in the reasoning-effort model tier at all. Any table here would have to track
-// the host's model catalog and would rot exactly like the pinned model IDs did,
-// so `--effort` is forwarded only when the user asks for it.
+// the host's model catalog and would rot exactly like the pinned model IDs did.
+// `--effort` is forwarded only for an explicit value or CC_PLUGIN_CODEX_DEFAULT_EFFORT.
+function configuredEnv(name) {
+  return String(process.env[name] ?? "").trim();
+}
+
 export function resolveDefaultModel(model) {
   if (model == null || String(model).trim() === "") {
-    return DEFAULT_MODEL;
+    return configuredEnv("CC_PLUGIN_CODEX_DEFAULT_MODEL") || DEFAULT_MODEL;
   }
   return model;
+}
+
+// Canonical model for a Claude launch. Explicit wins, then the env model, then
+// `fallback` (opus). Pass `null` when an unset model must stay unset — the
+// turn-end gate does that and must not invent --model opus.
+export function resolveConfiguredModel(model, fallback = DEFAULT_MODEL) {
+  return (
+    resolveModel(model) ||
+    resolveModel(configuredEnv("CC_PLUGIN_CODEX_DEFAULT_MODEL")) ||
+    fallback ||
+    undefined
+  );
+}
+
+// Explicit effort wins. Otherwise use CC_PLUGIN_CODEX_DEFAULT_EFFORT, validated
+// with the same rules as --effort. Blank means no effort. Invalid is an error.
+export function resolveConfiguredEffort(effort) {
+  const explicit = effort != null && String(effort).trim() !== "";
+  return resolveEffort(explicit ? effort : configuredEnv("CC_PLUGIN_CODEX_DEFAULT_EFFORT"));
 }
 
 export function resolveModel(model) {
@@ -690,7 +828,6 @@ export function resolveEffort(effort) {
  * The prompt is intentionally excluded and is written to stdin by runClaudeTurn
  * so Windows process creation never has to carry a repository-sized prompt.
  */
-/** @visibleForTesting */
 export function buildArgs(prompt, options = {}) {
   const args = ["-p"];
   // No --bare: it breaks OAuth auth. Isolation is achieved via --allowedTools.
@@ -711,7 +848,9 @@ export function buildArgs(prompt, options = {}) {
   }
   // Gate on the resolved value, not the raw input: both resolvers return
   // undefined for whitespace-only strings, and pushing undefined into argv
-  // throws ERR_INVALID_ARG_TYPE in spawn().
+  // throws ERR_INVALID_ARG_TYPE in spawn(). Callers resolve env defaults
+  // before this and pass the result in. This function does not read the
+  // environment.
   const model = resolveModel(options.model);
   if (model) {
     args.push("--model", model);
@@ -746,6 +885,9 @@ export function buildArgs(prompt, options = {}) {
   if (options.settingsFile) {
     args.push("--settings", options.settingsFile);
   }
+  if (options.settingSources) {
+    args.push("--setting-sources", options.settingSources);
+  }
   if (options.mcpConfigFile) {
     args.push("--mcp-config", options.mcpConfigFile);
   }
@@ -761,6 +903,17 @@ export function buildArgs(prompt, options = {}) {
  * Returns { status, sessionId, finalMessage, toolUses, touchedFiles, stderr, pid, pidIdentity }
  */
 export async function runClaudeTurn(cwd, prompt, options = {}) {
+  if (options.settingSources) {
+    let versionOutput = options.claudeVersion;
+    if (versionOutput == null) {
+      const claude = getClaudeAvailability(cwd);
+      if (!claude.available) {
+        throw new Error(claude.detail);
+      }
+      versionOutput = claude.detail;
+    }
+    assertSettingSourcesSupported(versionOutput);
+  }
   const args = buildArgs(prompt, {
     outputFormat: "stream-json",
     ...options,
@@ -789,14 +942,14 @@ export async function runClaudeTurn(cwd, prompt, options = {}) {
     }
 
     let pidIdentity = null;
-    try {
-      pidIdentity = getProcessIdentity(proc.pid);
-    } catch {
-      // Best-effort — may fail on some platforms
-    }
-
-    // Notify caller of child PID at spawn time (before execution completes)
+    // Identity is only stored from onSpawn. Skip the ps/powershell probe when
+    // the caller does not record it.
     if (options.onSpawn) {
+      try {
+        pidIdentity = getProcessIdentity(proc.pid);
+      } catch {
+        // Best-effort — may fail on some platforms
+      }
       options.onSpawn({ pid: proc.pid, pidIdentity });
     }
 
@@ -927,41 +1080,79 @@ export async function runClaudeAdversarialReview(
  * Cancel a running Claude Code process.
  * Uses process group kill with PID identity verification.
  */
-export async function cancelClaudeProcess(pid, pidIdentity) {
+export async function cancelClaudeProcess(pid, pidIdentity, options = {}) {
+  const platform = options.platform ?? process.platform;
+  const validateProcessIdentityImpl =
+    options.validateProcessIdentityImpl ?? validateProcessIdentity;
+
   // Verify PID identity to prevent killing recycled PIDs
-  if (pidIdentity && !validateProcessIdentity(pid, pidIdentity)) {
+  if (pidIdentity && !validateProcessIdentityImpl(pid, pidIdentity)) {
     return {
       cancelled: true,
       note: "Process already exited (PID recycled)",
     };
   }
 
-  // SIGTERM to entire process group
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
+  if (platform === "win32") {
+    const terminateProcessTreeImpl =
+      options.terminateProcessTreeImpl ?? terminateProcessTree;
+    try {
+      const termination = terminateProcessTreeImpl(pid, { platform });
+      return termination.delivered
+        ? { cancelled: true }
+        : { cancelled: true, note: "Process not found" };
+    } catch (error) {
+      const note = error instanceof Error ? error.message : String(error);
+      return { cancelled: false, note };
+    }
+  }
+
+  const killImpl = options.killImpl ?? process.kill.bind(process);
+  const signaled = signalProcessGroup(pid, "SIGTERM", killImpl);
+  if (signaled === "gone") {
     return { cancelled: true, note: "Process not found" };
+  }
+  if (signaled === "denied") {
+    return { cancelled: false, note: "Operation not permitted" };
+  }
+  if (signaled instanceof Error) {
+    return { cancelled: false, note: signaled.message };
   }
 
   // Wait for process group to die
-  const dead = await waitForProcessGroup(pid, 5000);
+  const dead = await waitForProcessGroup(
+    pid,
+    options.groupWaitMs ?? 5000,
+    killImpl,
+    options,
+  );
   if (dead) {
     return { cancelled: true };
   }
 
-  // Escalate to SIGKILL
-  if (pidIdentity && !validateProcessIdentity(pid, pidIdentity)) {
+  // Escalate to SIGKILL. A reaped leader no longer matches its identity, but
+  // a child that ignored SIGTERM is still in the group. Only skip when that
+  // group is gone too, so a recycled pid is not signaled.
+  if (
+    pidIdentity &&
+    !validateProcessIdentityImpl(pid, pidIdentity) &&
+    !isProcessGroupAlive(pid, killImpl, options)
+  ) {
     return {
       cancelled: true,
       note: "Process exited during SIGTERM wait",
     };
   }
 
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {}
+  const killed = signalProcessGroup(pid, "SIGKILL", killImpl);
+  if (killed === "denied") {
+    return { cancelled: false, note: "Operation not permitted" };
+  }
+  if (killed instanceof Error) {
+    return { cancelled: false, note: killed.message };
+  }
 
-  const killedDead = await waitForProcessGroup(pid, 3000);
+  const killedDead = await waitForProcessGroup(pid, 3000, killImpl, options);
   if (killedDead) {
     return { cancelled: true };
   }
@@ -972,20 +1163,51 @@ export async function cancelClaudeProcess(pid, pidIdentity) {
   };
 }
 
-function isProcessGroupAlive(pgid) {
+function signalDenied(error) {
+  return error?.code === "EPERM" || error?.code === "EACCES";
+}
+
+// ESRCH means the process is gone. EPERM/EACCES means it is not: try the pid
+// itself, and if that is denied too the cancel did not happen.
+function signalProcessGroup(pid, signal, killImpl) {
   try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch {
-    return false;
+    killImpl(-pid, signal);
+    return "signaled";
+  } catch (error) {
+    if (error?.code === "ESRCH") return "gone";
+    if (!signalDenied(error)) {
+      return error instanceof Error ? error : new Error(String(error));
+    }
+    try {
+      killImpl(pid, signal);
+      return "signaled";
+    } catch (inner) {
+      if (inner?.code === "ESRCH") return "gone";
+      if (signalDenied(inner)) return "denied";
+      return inner instanceof Error ? inner : new Error(String(inner));
+    }
   }
 }
 
-async function waitForProcessGroup(pgid, timeoutMs) {
+function isProcessGroupAlive(pgid, killImpl = process.kill.bind(process), options = {}) {
+  // ESRCH means the group is dead. EPERM/EACCES is inconclusive: macOS
+  // returns that for a zombie session leader, so only then fall back to the
+  // leader probe. A successful probe is not enough on Linux, where the same
+  // zombie still makes kill(-pgid, 0) succeed.
+  try {
+    killImpl(-pgid, 0);
+  } catch (error) {
+    if (!signalDenied(error)) return false;
+    return isProcessAlive(pgid, { killImpl });
+  }
+  return succeededGroupProbeIsLive(pgid, options);
+}
+
+async function waitForProcessGroup(pgid, timeoutMs, killImpl, options = {}) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    if (!isProcessGroupAlive(pgid)) return true;
+    if (!isProcessGroupAlive(pgid, killImpl, options)) return true;
     await new Promise((r) => setTimeout(r, 100));
   }
-  return !isProcessGroupAlive(pgid);
+  return !isProcessGroupAlive(pgid, killImpl, options);
 }
